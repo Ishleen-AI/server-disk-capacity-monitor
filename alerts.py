@@ -362,6 +362,12 @@ class InodeEvaluator:
     def evaluate(self, point: MetricPoint, previous: Optional[MetricPoint],
                  explain: bool) -> Optional[AlertEvent]:
         threshold = self.rule.min_gap_pct
+        if point.inode_pct < 0 or point.inode_pct > 100:
+            self.was_above = None
+            if explain:
+                print(f"{point.date} {point.host} rule {self.rule.rule_id}: "
+                      "inode_pct out of range; rule skipped", file=sys.stderr)
+            return None
         gap_numerator = point.inode_pct * point.total_gb - point.used_gb * Decimal("100")
         above = gap_numerator >= threshold * point.total_gb
         gap = gap_numerator / point.total_gb
@@ -418,7 +424,7 @@ def format_alerts(alerts: Iterable[AlertEvent]) -> list[str]:
         a.date, rule_sort_key(a.rule_id), a.host
     ))
     return [
-        f"{a.date.isoformat():<10}  {a.rule_id:<4}{a.host:<16} {a.detail}"
+        f"{a.date.isoformat():<10}  {a.rule_id:<12}{a.host:<24} {a.detail}"
         for a in ordered
     ]
 
