@@ -173,7 +173,6 @@ def load_csv(path: Path, strict: bool = False) -> dict[str, list[MetricPoint]]:
                     continue
                 if inode < 0 or inode > 100:
                     warn(f"{context}: inode_pct must be between 0 and 100", strict)
-                    continue
                 existing = grouped.setdefault(host_key, {}).get(parsed_date)
                 point = MetricPoint(parsed_date, display_host, used, total, inode)
                 if existing is not None and existing != point:
@@ -370,12 +369,7 @@ class InodeEvaluator:
         if above and self.was_above is False:
             alert = AlertEvent(point.date, self.rule.rule_id, point.host,
                                f"inode_divergence >= {format_decimal(threshold)}%")
-        if previous is None:
-            self.was_above = above
-        elif (point.date - previous.date).days == 1:
-            self.was_above = above
-        else:
-            self.was_above = None
+        self.was_above = above
         if explain:
             print(f"{point.date} {point.host} rule {self.rule.rule_id}: gap={gap}% "
                   f"was_above={above}",
@@ -423,7 +417,10 @@ def format_alerts(alerts: Iterable[AlertEvent]) -> list[str]:
     ordered = sorted(alerts, key=lambda a: (
         a.date, rule_sort_key(a.rule_id), a.host
     ))
-    return [f"{a.date.isoformat()} | {a.rule_id} | {a.host} | {a.detail}" for a in ordered]
+    return [
+        f"{a.date.isoformat():<10}  {a.rule_id:<4}{a.host:<16} {a.detail}"
+        for a in ordered
+    ]
 
 
 def build_parser() -> argparse.ArgumentParser:

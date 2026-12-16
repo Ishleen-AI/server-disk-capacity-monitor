@@ -42,10 +42,10 @@ class AlertTests(unittest.TestCase):
         ]
         output = alerts.format_alerts(alerts.evaluate({"db-prod-01": db, "app-node-02": app}, rules))
         self.assertEqual(output, [
-            "2026-09-03 | 1 | db-prod-01 | utilization_pct >= 85%",
-            "2026-09-05 | 2 | app-node-02 | daily_growth_gb >= 40GB (2d)",
-            "2026-09-06 | 3 | db-prod-01 | days_to_full <= 5d (4d)",
-            "2026-09-08 | 4 | app-node-02 | inode_divergence >= 25%",
+            "2026-09-03  1   db-prod-01       utilization_pct >= 85%",
+            "2026-09-05  2   app-node-02      daily_growth_gb >= 40GB (2d)",
+            "2026-09-06  3   db-prod-01       days_to_full <= 5d (4d)",
+            "2026-09-08  4   app-node-02      inode_divergence >= 25%",
         ])
 
     def test_shuffled_csv_load_sort_and_cli_alignment(self):
@@ -69,7 +69,7 @@ class AlertTests(unittest.TestCase):
                                    str(csv_path), str(rules_path)],
                                   text=True, capture_output=True)
             self.assertEqual(proc.returncode, 0)
-            self.assertIn("2026-09-03 | 10 | B-SRV", proc.stdout)
+            self.assertIn("2026-09-03  10  B-SRV", proc.stdout)
             series = alerts.load_csv(csv_path)
             self.assertEqual([p.date.isoformat() for p in series["b-srv"]],
                              ["2026-09-02", "2026-09-03"])
@@ -118,6 +118,27 @@ class AlertTests(unittest.TestCase):
         rule = alerts.RuleConfig("i", "s", "inode_divergence", min_gap_pct=25)
         out = alerts.evaluate(series, [rule])
         self.assertEqual([a.date.isoformat() for a in out], ["2026-09-04"])
+
+    def test_inode_gap_across_missing_day_and_consecutive_pair(self):
+        rule = alerts.RuleConfig("i", "s", "inode_divergence", min_gap_pct=25)
+        gap_after_missing_day = {"s": [
+            point("2026-09-01", "s", 50, 100, 74),
+            point("2026-09-05", "s", 50, 100, 80),
+        ]}
+        self.assertEqual(
+            [a.date.isoformat() for a in alerts.evaluate(gap_after_missing_day, [rule])],
+            ["2026-09-05"],
+        )
+
+        consecutive_after_missing_day = {"s": [
+            point("2026-09-01", "s", 50, 100, 74),
+            point("2026-09-05", "s", 50, 100, 74),
+            point("2026-09-06", "s", 50, 100, 80),
+        ]}
+        self.assertEqual(
+            [a.date.isoformat() for a in alerts.evaluate(consecutive_after_missing_day, [rule])],
+            ["2026-09-06"],
+        )
 
     def test_exact_float_boundaries_and_overfull_row(self):
         utilization = {"s": [point("2026-09-01", "s", 29, 100, 10)]}
@@ -203,9 +224,9 @@ class AlertTests(unittest.TestCase):
             alerts.AlertEvent(date(2026, 9, 1), "2", "a", "detail"),
         ]
         lines = alerts.format_alerts(events)
-        self.assertIn(" | 2 | a |", lines[0])
-        self.assertIn(" | 2 | b |", lines[1])
-        self.assertIn(" | 10 | b |", lines[2])
+        self.assertIn("  2   a", lines[0])
+        self.assertIn("  2   b", lines[1])
+        self.assertIn("  10  b", lines[2])
 
     def test_header_variants_utf16_latin1_and_bad_rules(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -253,10 +274,10 @@ class AlertTests(unittest.TestCase):
         rules = alerts.load_rules(project / "rules.json")
         out = alerts.format_alerts(alerts.evaluate(series, rules))
         self.assertEqual(out, [
-            "2026-09-03 | 1 | db-prod-01 | utilization_pct >= 85%",
-            "2026-09-05 | 2 | app-node-02 | daily_growth_gb >= 40GB (2d)",
-            "2026-09-06 | 3 | db-prod-01 | days_to_full <= 5d (4d)",
-            "2026-09-08 | 4 | app-node-02 | inode_divergence >= 25%",
+            "2026-09-03  1   db-prod-01       utilization_pct >= 85%",
+            "2026-09-05  2   app-node-02      daily_growth_gb >= 40GB (2d)",
+            "2026-09-06  3   db-prod-01       days_to_full <= 5d (4d)",
+            "2026-09-08  4   app-node-02      inode_divergence >= 25%",
         ])
 
     def test_strict_and_cli_output(self):
@@ -274,7 +295,7 @@ class AlertTests(unittest.TestCase):
                                    str(csv_path), str(rules_path)],
                                   text=True, capture_output=True)
             self.assertEqual(proc.stdout,
-                             "2026-09-01 | 1 | s | utilization_pct >= 85%\n")
+                             "2026-09-01  1   s                utilization_pct >= 85%\n")
             csv_path.write_text(
                 "date,host,used_gb,total_gb,inode_pct\n"
                 "bad,s,x,0,20\n", encoding="utf-8")
