@@ -32,7 +32,7 @@ class AlertTests(unittest.TestCase):
             point("2026-09-05", "app-node-02", 450, 500, 80.5),
             point("2026-09-06", "app-node-02", 460, 500, 81),
             point("2026-09-07", "app-node-02", 470, 500, 82),
-            point("2026-09-08", "app-node-02", 480, 500, 125),
+            point("2026-09-08", "app-node-02", 350, 500, 95),
         ]
         rules = [
             alerts.RuleConfig("1", "db-prod-01", "utilization_pct", threshold_pct=85, hysteresis_pct=3),
@@ -42,10 +42,10 @@ class AlertTests(unittest.TestCase):
         ]
         output = alerts.format_alerts(alerts.evaluate({"db-prod-01": db, "app-node-02": app}, rules))
         self.assertEqual(output, [
-            "2026-09-03  1   db-prod-01      utilization_pct >= 85%",
-            "2026-09-05  2   app-node-02     daily_growth_gb >= 40GB (2d)",
-            "2026-09-06  3   db-prod-01      days_to_full <= 5d (4d)",
-            "2026-09-08  4   app-node-02     inode_divergence >= 25%",
+            "2026-09-03 | 1 | db-prod-01 | utilization_pct >= 85%",
+            "2026-09-05 | 2 | app-node-02 | daily_growth_gb >= 40GB (2d)",
+            "2026-09-06 | 3 | db-prod-01 | days_to_full <= 5d (4d)",
+            "2026-09-08 | 4 | app-node-02 | inode_divergence >= 25%",
         ])
 
     def test_shuffled_csv_load_sort_and_cli_alignment(self):
@@ -69,7 +69,7 @@ class AlertTests(unittest.TestCase):
                                    str(csv_path), str(rules_path)],
                                   text=True, capture_output=True)
             self.assertEqual(proc.returncode, 0)
-            self.assertIn("2026-09-03  10  b-srv", proc.stdout)
+            self.assertIn("2026-09-03 | 10 | B-SRV", proc.stdout)
             series = alerts.load_csv(csv_path)
             self.assertEqual([p.date.isoformat() for p in series["b-srv"]],
                              ["2026-09-02", "2026-09-03"])
@@ -83,6 +83,12 @@ class AlertTests(unittest.TestCase):
         self.assertEqual(len(out), 2)
         self.assertEqual(out[0].date, date(2026, 9, 1))
         self.assertEqual(out[1].date, date(2026, 9, 5))
+        exact = {"s": [point("2026-09-01", "s", 85), point("2026-09-02", "s", 82)]}
+        evaluator = alerts.UtilizationEvaluator(
+            alerts.RuleConfig("x", "s", "utilization_pct", threshold_pct=85, hysteresis_pct=3))
+        evaluator.evaluate(exact["s"][0], None, False)
+        evaluator.evaluate(exact["s"][1], exact["s"][0], False)
+        self.assertFalse(evaluator.armed)
 
     def test_growth_fires_once_and_gap_resets(self):
         series = {"s": [point("2026-09-01", "s", 10), point("2026-09-02", "s", 60),
@@ -111,7 +117,7 @@ class AlertTests(unittest.TestCase):
                         point("2026-09-04", "s", 50, 100, 80)]}
         rule = alerts.RuleConfig("i", "s", "inode_divergence", min_gap_pct=25)
         out = alerts.evaluate(series, [rule])
-        self.assertEqual([a.date.isoformat() for a in out], ["2026-09-01", "2026-09-04"])
+        self.assertEqual([a.date.isoformat() for a in out], ["2026-09-04"])
 
     def test_exact_float_boundaries_and_overfull_row(self):
         utilization = {"s": [point("2026-09-01", "s", 29, 100, 10)]}
@@ -124,7 +130,7 @@ class AlertTests(unittest.TestCase):
                        point("2026-09-03", "s", 55.1, 100, 80.1)]}
         rule = alerts.RuleConfig("i", "s", "inode_divergence", min_gap_pct=25)
         out = alerts.evaluate(inode, [rule])
-        self.assertEqual([a.date.isoformat() for a in out], ["2026-09-01", "2026-09-03"])
+        self.assertEqual([a.date.isoformat() for a in out], ["2026-09-03"])
 
         overfull = {"s": [point("2026-09-01", "s", 90, 100, 10),
                           point("2026-09-02", "s", 101, 100, 10)]}
@@ -162,6 +168,97 @@ class AlertTests(unittest.TestCase):
             rules.write_text("[]", encoding="utf-8")
             self.assertEqual(alerts.load_rules(rules), [])
 
+    def test_exact_growth_boundary(self):
+        series = {"s": [point("2026-09-01", "s", 10),
+                        point("2026-09-02", "s", 50),
+                        point("2026-09-03", "s", 90)]}
+        rule = alerts.RuleConfig("g", "s", "daily_growth_gb",
+                                 min_delta_gb=40, streak_days=2)
+        out = alerts.evaluate(series, [rule])
+        self.assertEqual([a.date.isoformat() for a in out], ["2026-09-03"])
+
+    def test_days_to_full_exact_boundary_and_sliding_window(self):
+        exact = {"s": [point("2026-09-01", "s", 100, 130),
+                       point("2026-09-02", "s", 110, 130),
+                       point("2026-09-03", "s", 120, 130)]}
+        rule = alerts.RuleConfig("d", "s", "days_to_full",
+                                 lookback_days=2, max_days_left=1)
+        self.assertEqual([a.date.isoformat() for a in alerts.evaluate(exact, [rule])],
+                         ["2026-09-03"])
+
+        window = {"s": [point("2026-09-01", "s", 100, 200),
+                        point("2026-09-02", "s", 120, 200),
+                        point("2026-09-03", "s", 140, 200),
+                        point("2026-09-04", "s", 160, 200),
+                        point("2026-09-05", "s", 180, 200)]}
+        rule = alerts.RuleConfig("w", "s", "days_to_full",
+                                 lookback_days=2, max_days_left=0.8)
+        out = alerts.evaluate(window, [rule])
+        self.assertEqual(out, [])
+
+    def test_numeric_rule_ids_sort_before_non_numeric_and_ties_use_host(self):
+        events = [
+            alerts.AlertEvent(date(2026, 9, 1), "10", "b", "detail"),
+            alerts.AlertEvent(date(2026, 9, 1), "2", "b", "detail"),
+            alerts.AlertEvent(date(2026, 9, 1), "2", "a", "detail"),
+        ]
+        lines = alerts.format_alerts(events)
+        self.assertIn(" | 2 | a |", lines[0])
+        self.assertIn(" | 2 | b |", lines[1])
+        self.assertIn(" | 10 | b |", lines[2])
+
+    def test_header_variants_utf16_latin1_and_bad_rules(self):
+        with tempfile.TemporaryDirectory() as temp:
+            utf16 = Path(temp) / "utf16.csv"
+            utf16.write_bytes(
+                "date, host, used_gb, total_gb, inode_pct\n"
+                "2026-09-01,db,29,100,10\n".encode("utf-16"))
+            series = alerts.load_csv(utf16)
+            self.assertIn("db", series)
+
+            latin = Path(temp) / "latin.csv"
+            latin.write_bytes(
+                "date,host,used_gb,total_gb,inode_pct\n"
+                "2026-09-01,DB-\xe9,29,100,10\n".encode("latin-1"))
+            latin_series = alerts.load_csv(latin)
+            self.assertIn("db-é", latin_series)
+
+            for bad in (
+                [{"id": "1", "host": "s", "type": "daily_growth_gb",
+                  "min_delta_gb": 40}],
+                [{"id": "1", "host": "s", "type": "days_to_full",
+                  "max_days_left": 5}],
+                [{"id": "1", "host": "s", "type": "utilization_pct",
+                  "threshold_pct": 85, "hysteresis_pct": -1}],
+                [{"id": "1", "host": "s", "type": "utilization_pct",
+                  "threshold_pct": 85, "hysteresis_pct": 3},
+                 {"id": "1", "host": "a", "type": "inode_divergence",
+                  "min_gap_pct": 20}],
+            ):
+                rules_path = Path(temp) / "bad.json"
+                rules_path.write_text(json.dumps(bad), encoding="utf-8")
+                with self.assertRaises(alerts.DirtyDataError):
+                    alerts.load_rules(rules_path)
+
+            huge = Path(temp) / "huge.csv"
+            huge.write_text(
+                "date,host,used_gb,total_gb,inode_pct\n"
+                "2026-09-01,s,1e999999,100,10\n", encoding="utf-8")
+            huge_series = alerts.load_csv(huge)
+            self.assertEqual(huge_series, {})
+
+    def test_shipped_sample_files(self):
+        project = Path(alerts.__file__).parent
+        series = alerts.load_csv(project / "disk_usage.csv")
+        rules = alerts.load_rules(project / "rules.json")
+        out = alerts.format_alerts(alerts.evaluate(series, rules))
+        self.assertEqual(out, [
+            "2026-09-03 | 1 | db-prod-01 | utilization_pct >= 85%",
+            "2026-09-05 | 2 | app-node-02 | daily_growth_gb >= 40GB (2d)",
+            "2026-09-06 | 3 | db-prod-01 | days_to_full <= 5d (4d)",
+            "2026-09-08 | 4 | app-node-02 | inode_divergence >= 25%",
+        ])
+
     def test_strict_and_cli_output(self):
         with tempfile.TemporaryDirectory() as temp:
             csv_path = Path(temp) / "usage.csv"
@@ -177,7 +274,7 @@ class AlertTests(unittest.TestCase):
                                    str(csv_path), str(rules_path)],
                                   text=True, capture_output=True)
             self.assertEqual(proc.stdout,
-                             "2026-09-01  1   s               utilization_pct >= 85%\n")
+                             "2026-09-01 | 1 | s | utilization_pct >= 85%\n")
             csv_path.write_text(
                 "date,host,used_gb,total_gb,inode_pct\n"
                 "bad,s,x,0,20\n", encoding="utf-8")

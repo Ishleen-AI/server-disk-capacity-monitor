@@ -5,12 +5,13 @@ from __future__ import annotations
 
 import argparse
 import csv
+import io
 import json
 import sys
 from collections import deque
 from dataclasses import dataclass
 from datetime import date
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, DecimalException, InvalidOperation
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -24,7 +25,6 @@ class MetricPoint:
     inode_pct: Decimal
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "host", normalize_host(self.host))
         for name in ("used_gb", "total_gb", "inode_pct"):
             object.__setattr__(self, name, Decimal(str(getattr(self, name))))
 
@@ -80,8 +80,10 @@ def decimal_number(value: object, name: str, strict: bool, context: str) -> Opti
         number = Decimal(str(value).strip())
         if not number.is_finite():
             raise InvalidOperation
+        if abs(number.adjusted()) > 100000:
+            raise InvalidOperation
         return number
-    except (InvalidOperation, TypeError, ValueError):
+    except (DecimalException, InvalidOperation, TypeError, ValueError):
         warn(f"{context}: invalid {name} {value!r}", strict)
         return None
 
@@ -102,26 +104,60 @@ def warn(message: str, strict: bool) -> None:
     print(f"warning: {message}", file=sys.stderr)
 
 
+def decode_csv(path: Path) -> str:
+    data = path.read_bytes()
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return data.decode("utf-16")
+        except UnicodeDecodeError as exc:
+            raise DirtyDataError(f"cannot decode CSV as UTF-16: {exc}") from exc
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        if b"\x00" in data[:4096]:
+            if len(data) >= 4:
+                even_nulls = data[1::2].count(0)
+                odd_nulls = data[0::2].count(0)
+                encoding = "utf-16-le" if even_nulls >= odd_nulls else "utf-16-be"
+            else:
+                encoding = "utf-16-le"
+            try:
+                return data.decode(encoding)
+            except UnicodeDecodeError as exc:
+                raise DirtyDataError(f"cannot decode CSV: {exc}") from exc
+        try:
+            return data.decode("latin-1")
+        except UnicodeDecodeError as exc:
+            raise DirtyDataError(f"cannot decode CSV: {exc}") from exc
+
+
 def load_csv(path: Path, strict: bool = False) -> dict[str, list[MetricPoint]]:
     """Load and validate rows, keeping the latest duplicate row."""
     grouped: dict[str, dict[date, MetricPoint]] = {}
-    with path.open("r", newline="", encoding="utf-8-sig") as handle:
+    rows_seen = 0
+    valid_rows = 0
+    text = decode_csv(path)
+    with io.StringIO(text, newline="") as handle:
         reader = csv.DictReader(handle)
+        if reader.fieldnames is not None:
+            reader.fieldnames = [name.strip().lower() for name in reader.fieldnames]
         required = {"date", "host", "used_gb", "total_gb", "inode_pct"}
-        if reader.fieldnames is None or not required.issubset({x.strip() for x in reader.fieldnames}):
+        if reader.fieldnames is None or not required.issubset(set(reader.fieldnames)):
             raise DirtyDataError("CSV missing required columns: date,host,used_gb,total_gb,inode_pct")
         for line, row in enumerate(reader, start=2):
             context = f"{path}:{line}"
             try:
                 if not any(str(value).strip() for value in row.values() if value is not None):
                     continue
+                rows_seen += 1
                 raw_date = row.get("date")
                 raw_host = row.get("host")
                 if raw_date is None or raw_host is None:
                     raise ValueError
                 parsed_date = parse_date(raw_date, strict, context)
-                host = normalize_host(raw_host)
-                if not host:
+                display_host = raw_host.strip()
+                host_key = normalize_host(display_host)
+                if not host_key:
                     warn(f"{context}: missing host", strict)
                     continue
                 used = decimal_number(row.get("used_gb", ""), "used_gb", strict, context)
@@ -135,14 +171,23 @@ def load_csv(path: Path, strict: bool = False) -> dict[str, list[MetricPoint]]:
                 if used < 0:
                     warn(f"{context}: used_gb must be >= 0", strict)
                     continue
-                existing = grouped.setdefault(host, {}).get(parsed_date)
-                point = MetricPoint(parsed_date, host, used, total, inode)
+                if inode < 0 or inode > 100:
+                    warn(f"{context}: inode_pct must be between 0 and 100", strict)
+                    continue
+                existing = grouped.setdefault(host_key, {}).get(parsed_date)
+                point = MetricPoint(parsed_date, display_host, used, total, inode)
                 if existing is not None and existing != point:
-                    warn(f"{context}: duplicate {host} {parsed_date.isoformat()} "
+                    warn(f"{context}: duplicate {display_host} {parsed_date.isoformat()} "
                          "has conflicting values; keeping latest row", strict)
-                grouped[host][parsed_date] = point
+                grouped[host_key][parsed_date] = point
+                valid_rows += 1
             except (TypeError, AttributeError, ValueError) as exc:
                 warn(f"{context}: malformed row ({exc})", strict)
+    skipped = rows_seen - valid_rows
+    if skipped > 0 and not grouped:
+        print(f"warning: {skipped} CSV row(s) were skipped; no valid host data remains", file=sys.stderr)
+    elif skipped > 0:
+        print(f"warning: {skipped} CSV row(s) were skipped", file=sys.stderr)
     return {host: sorted(rows.values(), key=lambda point: point.date) for host, rows in grouped.items()}
 
 
@@ -152,10 +197,13 @@ def number(obj: dict, key: str) -> Decimal:
     value = obj[key]
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise DirtyDataError(f"rule field {key} must be numeric")
-    value = Decimal(str(value))
-    if not value.is_finite():
-        raise DirtyDataError(f"rule field {key} must be finite")
-    return value
+    try:
+        value_decimal = Decimal(str(value))
+    except DecimalException as exc:
+        raise DirtyDataError(f"rule field {key} must be numeric") from exc
+    if not value_decimal.is_finite() or abs(value_decimal.adjusted()) > 100000:
+        raise DirtyDataError(f"rule field {key} must be finite and within supported range")
+    return value_decimal
 
 
 def load_rules(path: Path) -> list[RuleConfig]:
@@ -176,20 +224,34 @@ def load_rules(path: Path) -> list[RuleConfig]:
         kind = str(obj["type"]).strip()
         kwargs: dict[str, object] = {}
         if kind == "utilization_pct":
-            kwargs.update(threshold_pct=number(obj, "threshold_pct"),
-                          hysteresis_pct=number(obj, "hysteresis_pct"))
+            threshold = number(obj, "threshold_pct")
+            hysteresis = number(obj, "hysteresis_pct")
+            if threshold < 0 or threshold > 100:
+                raise DirtyDataError("threshold_pct must be between 0 and 100")
+            if hysteresis < 0:
+                raise DirtyDataError("hysteresis_pct must be >= 0")
+            kwargs.update(threshold_pct=threshold, hysteresis_pct=hysteresis)
         elif kind == "daily_growth_gb":
-            streak = obj["streak_days"]
+            streak = obj.get("streak_days")
             if isinstance(streak, bool) or not isinstance(streak, int) or streak < 1:
                 raise DirtyDataError("streak_days must be a positive integer")
-            kwargs.update(min_delta_gb=number(obj, "min_delta_gb"), streak_days=streak)
+            min_delta = number(obj, "min_delta_gb")
+            if min_delta < 0:
+                raise DirtyDataError("min_delta_gb must be >= 0")
+            kwargs.update(min_delta_gb=min_delta, streak_days=streak)
         elif kind == "days_to_full":
-            lookback = obj["lookback_days"]
+            lookback = obj.get("lookback_days")
             if isinstance(lookback, bool) or not isinstance(lookback, int) or lookback < 1:
                 raise DirtyDataError("lookback_days must be a positive integer")
-            kwargs.update(lookback_days=lookback, max_days_left=number(obj, "max_days_left"))
+            max_days = number(obj, "max_days_left")
+            if max_days < 0:
+                raise DirtyDataError("max_days_left must be >= 0")
+            kwargs.update(lookback_days=lookback, max_days_left=max_days)
         elif kind == "inode_divergence":
-            kwargs.update(min_gap_pct=number(obj, "min_gap_pct"))
+            min_gap = number(obj, "min_gap_pct")
+            if min_gap < 0 or min_gap > 100:
+                raise DirtyDataError("min_gap_pct must be between 0 and 100")
+            kwargs.update(min_gap_pct=min_gap)
         else:
             raise DirtyDataError(f"unknown rule type: {kind}")
         host = "*" if str(obj["host"]).strip() == "*" else normalize_host(str(obj["host"]))
@@ -296,7 +358,7 @@ class DaysToFullEvaluator:
 class InodeEvaluator:
     def __init__(self, rule: RuleConfig) -> None:
         self.rule = rule
-        self.was_above = False
+        self.was_above: Optional[bool] = None
 
     def evaluate(self, point: MetricPoint, previous: Optional[MetricPoint],
                  explain: bool) -> Optional[AlertEvent]:
@@ -305,10 +367,15 @@ class InodeEvaluator:
         above = gap_numerator >= threshold * point.total_gb
         gap = gap_numerator / point.total_gb
         alert = None
-        if above and not self.was_above:
+        if above and self.was_above is False:
             alert = AlertEvent(point.date, self.rule.rule_id, point.host,
                                f"inode_divergence >= {format_decimal(threshold)}%")
-        self.was_above = above
+        if previous is None:
+            self.was_above = above
+        elif (point.date - previous.date).days == 1:
+            self.was_above = above
+        else:
+            self.was_above = None
         if explain:
             print(f"{point.date} {point.host} rule {self.rule.rule_id}: gap={gap}% "
                   f"was_above={above}",
@@ -356,7 +423,7 @@ def format_alerts(alerts: Iterable[AlertEvent]) -> list[str]:
     ordered = sorted(alerts, key=lambda a: (
         a.date, rule_sort_key(a.rule_id), a.host
     ))
-    return [f"{a.date.isoformat()}  {a.rule_id:<4}{a.host:<16}{a.detail}" for a in ordered]
+    return [f"{a.date.isoformat()} | {a.rule_id} | {a.host} | {a.detail}" for a in ordered]
 
 
 def build_parser() -> argparse.ArgumentParser:
