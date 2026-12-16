@@ -6,11 +6,11 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import math
 import sys
 from collections import deque
 from dataclasses import dataclass
 from datetime import date
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -19,9 +19,14 @@ from typing import Iterable, Optional
 class MetricPoint:
     date: date
     host: str
-    used_gb: float
-    total_gb: float
-    inode_pct: float
+    used_gb: Decimal
+    total_gb: Decimal
+    inode_pct: Decimal
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "host", normalize_host(self.host))
+        for name in ("used_gb", "total_gb", "inode_pct"):
+            object.__setattr__(self, name, Decimal(str(getattr(self, name))))
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,13 +34,21 @@ class RuleConfig:
     rule_id: str
     host: str
     rule_type: str
-    threshold_pct: Optional[float] = None
-    hysteresis_pct: Optional[float] = None
-    min_delta_gb: Optional[float] = None
+    threshold_pct: Optional[Decimal] = None
+    hysteresis_pct: Optional[Decimal] = None
+    min_delta_gb: Optional[Decimal] = None
     streak_days: Optional[int] = None
     lookback_days: Optional[int] = None
-    max_days_left: Optional[float] = None
-    min_gap_pct: Optional[float] = None
+    max_days_left: Optional[Decimal] = None
+    min_gap_pct: Optional[Decimal] = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "host", normalize_host(self.host) if self.host != "*" else "*")
+        for name in ("threshold_pct", "hysteresis_pct", "min_delta_gb",
+                     "max_days_left", "min_gap_pct"):
+            value = getattr(self, name)
+            if value is not None:
+                object.__setattr__(self, name, Decimal(str(value)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,15 +75,25 @@ def parse_date(value: str, strict: bool, context: str) -> Optional[date]:
         return None
 
 
-def finite_number(value: str, name: str, strict: bool, context: str) -> Optional[float]:
+def decimal_number(value: object, name: str, strict: bool, context: str) -> Optional[Decimal]:
     try:
-        number = float(value.strip())
-        if not math.isfinite(number):
-            raise ValueError
+        number = Decimal(str(value).strip())
+        if not number.is_finite():
+            raise InvalidOperation
         return number
-    except (TypeError, ValueError):
+    except (InvalidOperation, TypeError, ValueError):
         warn(f"{context}: invalid {name} {value!r}", strict)
         return None
+
+
+def format_decimal(value: Decimal) -> str:
+    if value == value.to_integral_value():
+        return str(value.quantize(Decimal("1")))
+    return format(value.normalize(), "f").rstrip("0").rstrip(".")
+
+
+def normalize_host(host: str) -> str:
+    return host.strip().casefold()
 
 
 def warn(message: str, strict: bool) -> None:
@@ -90,18 +113,20 @@ def load_csv(path: Path, strict: bool = False) -> dict[str, list[MetricPoint]]:
         for line, row in enumerate(reader, start=2):
             context = f"{path}:{line}"
             try:
+                if not any(str(value).strip() for value in row.values() if value is not None):
+                    continue
                 raw_date = row.get("date")
                 raw_host = row.get("host")
                 if raw_date is None or raw_host is None:
                     raise ValueError
                 parsed_date = parse_date(raw_date, strict, context)
-                host = raw_host.strip()
+                host = normalize_host(raw_host)
                 if not host:
                     warn(f"{context}: missing host", strict)
                     continue
-                used = finite_number(row.get("used_gb", ""), "used_gb", strict, context)
-                total = finite_number(row.get("total_gb", ""), "total_gb", strict, context)
-                inode = finite_number(row.get("inode_pct", ""), "inode_pct", strict, context)
+                used = decimal_number(row.get("used_gb", ""), "used_gb", strict, context)
+                total = decimal_number(row.get("total_gb", ""), "total_gb", strict, context)
+                inode = decimal_number(row.get("inode_pct", ""), "inode_pct", strict, context)
                 if parsed_date is None or used is None or total is None or inode is None:
                     continue
                 if total <= 0:
@@ -110,23 +135,25 @@ def load_csv(path: Path, strict: bool = False) -> dict[str, list[MetricPoint]]:
                 if used < 0:
                     warn(f"{context}: used_gb must be >= 0", strict)
                     continue
-                if used > total:
-                    warn(f"{context}: used_gb exceeds total_gb", strict)
-                    continue
-                grouped.setdefault(host, {})[parsed_date] = MetricPoint(parsed_date, host, used, total, inode)
+                existing = grouped.setdefault(host, {}).get(parsed_date)
+                point = MetricPoint(parsed_date, host, used, total, inode)
+                if existing is not None and existing != point:
+                    warn(f"{context}: duplicate {host} {parsed_date.isoformat()} "
+                         "has conflicting values; keeping latest row", strict)
+                grouped[host][parsed_date] = point
             except (TypeError, AttributeError, ValueError) as exc:
                 warn(f"{context}: malformed row ({exc})", strict)
     return {host: sorted(rows.values(), key=lambda point: point.date) for host, rows in grouped.items()}
 
 
-def number(obj: dict, key: str) -> float:
+def number(obj: dict, key: str) -> Decimal:
     if key not in obj:
         raise DirtyDataError(f"rule is missing field {key}")
     value = obj[key]
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise DirtyDataError(f"rule field {key} must be numeric")
-    value = float(value)
-    if not math.isfinite(value):
+    value = Decimal(str(value))
+    if not value.is_finite():
         raise DirtyDataError(f"rule field {key} must be finite")
     return value
 
@@ -136,9 +163,16 @@ def load_rules(path: Path) -> list[RuleConfig]:
     if not isinstance(data, list):
         raise DirtyDataError("rules JSON must contain a JSON array")
     rules: list[RuleConfig] = []
+    seen_ids: set[str] = set()
     for index, obj in enumerate(data, start=1):
         if not isinstance(obj, dict) or not all(k in obj for k in ("id", "host", "type")):
             raise DirtyDataError(f"rule {index} needs id, host, and type")
+        rule_id = str(obj["id"]).strip()
+        if not rule_id:
+            raise DirtyDataError(f"rule {index} has an empty id")
+        if rule_id in seen_ids:
+            raise DirtyDataError(f"duplicate rule id: {rule_id}")
+        seen_ids.add(rule_id)
         kind = str(obj["type"]).strip()
         kwargs: dict[str, object] = {}
         if kind == "utilization_pct":
@@ -158,7 +192,8 @@ def load_rules(path: Path) -> list[RuleConfig]:
             kwargs.update(min_gap_pct=number(obj, "min_gap_pct"))
         else:
             raise DirtyDataError(f"unknown rule type: {kind}")
-        rules.append(RuleConfig(str(obj["id"]).strip(), str(obj["host"]).strip(), kind, **kwargs))
+        host = "*" if str(obj["host"]).strip() == "*" else normalize_host(str(obj["host"]))
+        rules.append(RuleConfig(rule_id, host, kind, **kwargs))
     return rules
 
 
@@ -169,25 +204,27 @@ class UtilizationEvaluator:
 
     def evaluate(self, point: MetricPoint, previous: Optional[MetricPoint],
                  explain: bool) -> Optional[AlertEvent]:
-        pct = point.used_gb / point.total_gb * 100.0
-        threshold = float(self.rule.threshold_pct)
-        hysteresis = float(self.rule.hysteresis_pct)
+        threshold = self.rule.threshold_pct
+        hysteresis = self.rule.hysteresis_pct
+        pct = point.used_gb * Decimal("100") / point.total_gb
+        at_threshold = point.used_gb * Decimal("100") >= threshold * point.total_gb
+        below_hysteresis = point.used_gb * Decimal("100") < (threshold - hysteresis) * point.total_gb
         alert = None
-        if self.armed and pct >= threshold:
+        if self.armed and at_threshold:
             self.armed = False
             alert = AlertEvent(point.date, self.rule.rule_id, point.host,
-                               f"utilization_pct >= {threshold:g}%")
+                               f"utilization_pct >= {format_decimal(threshold)}%")
             if explain:
-                print(f"{point.date} {point.host} rule {self.rule.rule_id}: "
-                      f"util={pct:.6g}%; ARMED -> TRIGGERED", file=sys.stderr)
-        elif not self.armed and pct < threshold - hysteresis:
+                print(f"{point.date} {point.host} rule {self.rule.rule_id}: util={pct}% "
+                      "ARMED -> TRIGGERED", file=sys.stderr)
+        elif not self.armed and below_hysteresis:
             self.armed = True
             if explain:
-                print(f"{point.date} {point.host} rule {self.rule.rule_id}: "
-                      f"util={pct:.6g}%; TRIGGERED -> ARMED", file=sys.stderr)
+                print(f"{point.date} {point.host} rule {self.rule.rule_id}: util={pct}% "
+                      "TRIGGERED -> ARMED", file=sys.stderr)
         elif explain:
-            print(f"{point.date} {point.host} rule {self.rule.rule_id}: "
-                  f"util={pct:.6g}%; state={'ARMED' if self.armed else 'TRIGGERED'}",
+            print(f"{point.date} {point.host} rule {self.rule.rule_id}: util={pct}% "
+                  f"state={'ARMED' if self.armed else 'TRIGGERED'}",
                   file=sys.stderr)
         return alert
 
@@ -203,12 +240,12 @@ class GrowthEvaluator:
             self.streak = 0
         else:
             delta = point.used_gb - previous.used_gb
-            self.streak = self.streak + 1 if delta >= float(self.rule.min_delta_gb) else 0
+            self.streak = self.streak + 1 if delta >= self.rule.min_delta_gb else 0
         target = int(self.rule.streak_days)
         alert = None
         if self.streak == target:
             alert = AlertEvent(point.date, self.rule.rule_id, point.host,
-                               f"daily_growth_gb >= {float(self.rule.min_delta_gb):g}GB ({target}d)")
+                               f"daily_growth_gb >= {format_decimal(self.rule.min_delta_gb)}GB ({target}d)")
         if explain:
             print(f"{point.date} {point.host} rule {self.rule.rule_id}: "
                   f"daily_growth_gb streak={self.streak}", file=sys.stderr)
@@ -218,37 +255,40 @@ class GrowthEvaluator:
 class DaysToFullEvaluator:
     def __init__(self, rule: RuleConfig) -> None:
         self.rule = rule
-        self.window: deque[float] = deque(maxlen=int(rule.lookback_days))
-        self.window_sum = 0.0
+        self.window: deque[Decimal] = deque(maxlen=int(rule.lookback_days))
+        self.window_sum = Decimal("0")
         self.is_active = False
 
     def evaluate(self, point: MetricPoint, previous: Optional[MetricPoint],
                  explain: bool) -> Optional[AlertEvent]:
-        if previous is None or (point.date - previous.date).days != 1:
-            self.window.clear()
-            self.window_sum = 0.0
+        if previous is not None:
+            elapsed_days = (point.date - previous.date).days
+            if elapsed_days > 0:
+                if len(self.window) == self.window.maxlen:
+                    self.window_sum -= self.window[0]
+                normalized_delta = (point.used_gb - previous.used_gb) / Decimal(elapsed_days)
+                self.window.append(normalized_delta)
+                self.window_sum += normalized_delta
         else:
-            if len(self.window) == self.window.maxlen:
-                self.window_sum -= self.window[0]
-            self.window.append(point.used_gb - previous.used_gb)
-            self.window_sum += point.used_gb - previous.used_gb
+            self.window.clear()
+            self.window_sum = Decimal("0")
         alert = None
-        avg = self.window_sum / len(self.window) if self.window else 0.0
+        avg = self.window_sum / len(self.window) if self.window else Decimal("0")
         active = False
-        est: Optional[float] = None
+        est: Optional[Decimal] = None
         lookback = int(self.rule.lookback_days)
         if len(self.window) == lookback and avg > 0:
             remaining = point.total_gb - point.used_gb
             est = remaining / avg
-            active = est <= float(self.rule.max_days_left)
+            active = est <= self.rule.max_days_left
             if active and not self.is_active:
                 alert = AlertEvent(point.date, self.rule.rule_id, point.host,
-                                   f"days_to_full <= {float(self.rule.max_days_left):g}d ({lookback}d)")
+                                   f"days_to_full <= {format_decimal(self.rule.max_days_left)}d ({lookback}d)")
         self.is_active = active
         if explain:
-            estimate = "n/a" if est is None else f"{est:.6g}"
+            estimate = "n/a" if est is None else str(est)
             print(f"{point.date} {point.host} rule {self.rule.rule_id}: "
-                  f"avg_growth={avg:.6g}GB/d est_days={estimate}",
+                  f"avg_growth={avg}GB/d est_days={estimate}",
                   file=sys.stderr)
         return alert
 
@@ -260,18 +300,18 @@ class InodeEvaluator:
 
     def evaluate(self, point: MetricPoint, previous: Optional[MetricPoint],
                  explain: bool) -> Optional[AlertEvent]:
-        disk_pct = point.used_gb / point.total_gb * 100.0
-        gap = point.inode_pct - disk_pct
-        threshold = float(self.rule.min_gap_pct)
-        above = gap >= threshold
+        threshold = self.rule.min_gap_pct
+        gap_numerator = point.inode_pct * point.total_gb - point.used_gb * Decimal("100")
+        above = gap_numerator >= threshold * point.total_gb
+        gap = gap_numerator / point.total_gb
         alert = None
         if above and not self.was_above:
             alert = AlertEvent(point.date, self.rule.rule_id, point.host,
-                               f"inode_divergence >= {threshold:g}%")
+                               f"inode_divergence >= {format_decimal(threshold)}%")
         self.was_above = above
         if explain:
-            print(f"{point.date} {point.host} rule {self.rule.rule_id}: "
-                  f"gap={gap:.6g}% was_above={above}",
+            print(f"{point.date} {point.host} rule {self.rule.rule_id}: gap={gap}% "
+                  f"was_above={above}",
                   file=sys.stderr)
         return alert
 
@@ -288,6 +328,11 @@ def evaluate(series: dict[str, list[MetricPoint]], rules: Iterable[RuleConfig],
              explain: bool = False) -> list[AlertEvent]:
     """Evaluate all rules in one chronological pass per host."""
     alerts: list[AlertEvent] = []
+    known_hosts = set(series)
+    for rule in rules:
+        if rule.host != "*" and rule.host not in known_hosts:
+            print(f"warning: rule {rule.rule_id} host {rule.host!r} not found in CSV",
+                  file=sys.stderr)
     for host, points in series.items():
         applicable = [rule for rule in rules if rule.host == "*" or rule.host == host]
         evaluators = [EVALUATORS[rule.rule_type](rule) for rule in applicable]
@@ -308,8 +353,10 @@ def rule_sort_key(rule_id: str) -> tuple:
 
 
 def format_alerts(alerts: Iterable[AlertEvent]) -> list[str]:
-    ordered = sorted(alerts, key=lambda a: (a.date, rule_sort_key(a.rule_id)))
-    return [f"{a.date.isoformat()} | {a.rule_id} | {a.host} | {a.detail}" for a in ordered]
+    ordered = sorted(alerts, key=lambda a: (
+        a.date, rule_sort_key(a.rule_id), a.host
+    ))
+    return [f"{a.date.isoformat()}  {a.rule_id:<4}{a.host:<16}{a.detail}" for a in ordered]
 
 
 def build_parser() -> argparse.ArgumentParser:
