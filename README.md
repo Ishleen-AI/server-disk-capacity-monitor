@@ -1,7 +1,7 @@
 # Server Disk Capacity Monitor
 
 ## Run
-Requires Python 3.10+; no third-party packages.
+Python 3.10+; no third-party packages.
 
 ```bash
 python alerts.py disk_usage.csv rules.json
@@ -9,14 +9,19 @@ python alerts.py disk_usage.csv rules.json --strict --explain
 python -m unittest discover -v
 ```
 
-`--strict` rejects the first malformed CSV row; otherwise rows are skipped with warnings and a skipped-row summary. UTF-8 BOM and UTF-16 are detected; Latin-1 is the fallback, so a mislabelled file can produce garbled names rather than a decode failure. Headers are trimmed/lowercased. Latest conflicting `(date, host)` values win and warn. Missing dates, non-finite/oversized decimals, negative usage, and zero/non-positive totals are rejected; over-capacity usage is accepted. Inode values outside 0-100 warn but do not discard good disk data; strict mode rejects them, and non-strict inode rules ignore out-of-range samples while preserving the previous valid state. JSON rules must be arrays with unique IDs and required fields. Hosts are case-folded for matching but preserve CSV spelling in output. Missing hosts warn; wildcard `"*"` applies a rule to every host.
+CSV input is grouped and sorted by host/date. Output is sorted by date, numeric or lexical rule ID, then host. Columns are dynamically padded and separated by two spaces. `--strict` stops on the first bad CSV row; normal mode warns and continues. `--explain` writes rule math to stderr. Invalid JSON, unknown rule types, missing required rule fields, and duplicate rule IDs exit with code 2. Missing hosts warn. `*` is a supported wildcard.
 
-## Design
-Immutable slotted dataclasses hold typed rows, rules, and alerts. Rows are grouped in O(N), sorted per host in O(K log K), and each rule is evaluated in one chronological pass. Rule ID sorting is numeric for digit-only IDs, then lexical, with host as a tie-breaker.
+## Rules and edge choices
+The utilization rule uses exact decimal cross-multiplication and strict hysteresis. Daily growth requires consecutive calendar days and resets after a gap. Days-to-full requires the full lookback window, divides each transition by elapsed days, and re-arms after recovery; this is a deliberate edge state. Inode divergence compares adjacent recorded valid rows, while a missing day or invalid inode reading does not erase the valid state. The first row cannot fire.
 
-Output uses space-aligned columns, for example `2026-09-03  1   db-prod-01       utilization_pct >= 85%`. Utilization is an `ARMED -> TRIGGERED -> ARMED` FSM. Daily growth resets on a missing calendar day. Days-to-full keeps normalized transition growth across gaps and re-arms after recovery. Inode divergence compares against the immediately previous valid row; an out-of-range reading is ignored and preserves state. The first row does not fire because no prior state exists.
+## Data and verification
+Headers and hosts are trimmed; hosts are case-folded for matching but preserve their CSV spelling in output. UTF-8 BOM and UTF-16 are detected; Latin-1 is a documented fallback that can produce garbled names. Missing dates, invalid values, negative usage, non-positive totals, and out-of-range inode values are handled with warnings or strict-mode errors.
 
-## Prompt and Critical Thinking
-**Prompt used for the first version:** “Act as a Principal AI/ML Systems Engineer preparing a production-grade, zero-bloat CLI tool for a technical evaluation at Wissen Technology.” That master prompt requested a standard-library CLI, four rule engines, tests, and a README, plus the optional `--strict` and `--explain` flags. I added those flags as robustness/debug aids, not as options named in the PDF brief. Later review feedback led to exact decimal arithmetic, preserving over-capacity rows, and correcting calendar-gap behavior.
+The shipped sample was checked by hand: 865/1000=86.5%; the growth streak reaches two days on Sep 5; four days-to-full changes average 47.5 GB/day; 95-350/500*100=25 on Sep 8. The suite includes end-to-end and mutation tests.
 
-**Hand verification:** rule 1: 865/1000=86.5% on Sep 3. Rule 2: Sep 3 to Sep 4 adds 80GB, starting the streak; Sep 4 to Sep 5 adds 40GB, reaching two days on Sep 5. Rule 3: the last four changes are 75, -25, 0, and 140 GB, averaging (190/4)=47.5 GB/day; 20GB remaining gives about 20/47.5=0.42 days on Sep 6. Rule 4: 95 - 350/500*100=25 on Sep 8. Tests and shipped CSV/JSON use `python -m unittest discover -v` and `python alerts.py disk_usage.csv rules.json`.
+## Prompts and assistant mistakes
+**Main prompt used:** “Act as a Principal AI/ML Systems Engineer preparing a production-grade, zero-bloat CLI tool for a technical evaluation at Wissen Technology.” It requested `alerts.py`, the four rule state machines, standard-library-only code, tests, and README.
+
+**Prompt follow-ups:** after implementation, I asked for exact arithmetic and gap handling, then asked for robustness and missing tests.
+
+**Concrete assistant mistake:** an initial binary-float implementation could evaluate `29/100*100` as `28.999999999999996`, so a 29% threshold missed an exact boundary. The fix uses `Decimal` cross-multiplication. An exact-boundary test guards this, and an invalid-inode test ensures bad readings do not create alerts.

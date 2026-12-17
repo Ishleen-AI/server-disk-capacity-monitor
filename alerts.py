@@ -422,8 +422,13 @@ def format_alerts(alerts: Iterable[AlertEvent]) -> list[str]:
     ordered = sorted(alerts, key=lambda a: (
         a.date, rule_sort_key(a.rule_id), a.host
     ))
+    if not ordered:
+        return []
+    id_width = max(len(a.rule_id) for a in ordered)
+    host_width = max(len(a.host) for a in ordered)
     return [
-        f"{a.date.isoformat():<10}  {a.rule_id:<4}{a.host:<16} {a.detail}"
+        f"{a.date.isoformat()}  {a.rule_id:<{id_width}}  "
+        f"{a.host:<{host_width}}  {a.detail}"
         for a in ordered
     ]
 

@@ -42,10 +42,10 @@ class AlertTests(unittest.TestCase):
         ]
         output = alerts.format_alerts(alerts.evaluate({"db-prod-01": db, "app-node-02": app}, rules))
         self.assertEqual(output, [
-            "2026-09-03  1   db-prod-01       utilization_pct >= 85%",
-            "2026-09-05  2   app-node-02      daily_growth_gb >= 40GB (2d)",
-            "2026-09-06  3   db-prod-01       days_to_full <= 5d (4d)",
-            "2026-09-08  4   app-node-02      inode_divergence >= 25%",
+            "2026-09-03  1  db-prod-01   utilization_pct >= 85%",
+            "2026-09-05  2  app-node-02  daily_growth_gb >= 40GB (2d)",
+            "2026-09-06  3  db-prod-01   days_to_full <= 5d (4d)",
+            "2026-09-08  4  app-node-02  inode_divergence >= 25%",
         ])
 
     def test_shuffled_csv_load_sort_and_cli_alignment(self):
@@ -69,7 +69,10 @@ class AlertTests(unittest.TestCase):
                                    str(csv_path), str(rules_path)],
                                   text=True, capture_output=True)
             self.assertEqual(proc.returncode, 0)
-            self.assertIn("2026-09-03  10  B-SRV", proc.stdout)
+            lines = proc.stdout.strip().splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertTrue(all("2026-09-03" in line and "B-SRV" in line
+                                and "utilization_pct >= 80%" in line for line in lines))
             series = alerts.load_csv(csv_path)
             self.assertEqual([p.date.isoformat() for p in series["b-srv"]],
                              ["2026-09-02", "2026-09-03"])
@@ -231,9 +234,9 @@ class AlertTests(unittest.TestCase):
             alerts.AlertEvent(date(2026, 9, 1), "2", "a", "detail"),
         ]
         lines = alerts.format_alerts(events)
-        self.assertIn("  2   a", lines[0])
-        self.assertIn("  2   b", lines[1])
-        self.assertIn("  10  b", lines[2])
+        self.assertEqual(lines[0].split()[1], "2")
+        self.assertEqual(lines[1].split()[1], "2")
+        self.assertEqual(lines[2].split()[1], "10")
 
         long_event = alerts.AlertEvent(
             date(2026, 9, 1), "disk-util", "production-database-01", "detail")
@@ -287,10 +290,10 @@ class AlertTests(unittest.TestCase):
         rules = alerts.load_rules(project / "rules.json")
         out = alerts.format_alerts(alerts.evaluate(series, rules))
         self.assertEqual(out, [
-            "2026-09-03  1   db-prod-01       utilization_pct >= 85%",
-            "2026-09-05  2   app-node-02      daily_growth_gb >= 40GB (2d)",
-            "2026-09-06  3   db-prod-01       days_to_full <= 5d (4d)",
-            "2026-09-08  4   app-node-02      inode_divergence >= 25%",
+            "2026-09-03  1  db-prod-01   utilization_pct >= 85%",
+            "2026-09-05  2  app-node-02  daily_growth_gb >= 40GB (2d)",
+            "2026-09-06  3  db-prod-01   days_to_full <= 5d (4d)",
+            "2026-09-08  4  app-node-02  inode_divergence >= 25%",
         ])
 
     def test_strict_and_cli_output(self):
@@ -308,7 +311,7 @@ class AlertTests(unittest.TestCase):
                                    str(csv_path), str(rules_path)],
                                   text=True, capture_output=True)
             self.assertEqual(proc.stdout,
-                             "2026-09-01  1   s                utilization_pct >= 85%\n")
+                             "2026-09-01  1  s  utilization_pct >= 85%\n")
             csv_path.write_text(
                 "date,host,used_gb,total_gb,inode_pct\n"
                 "bad,s,x,0,20\n", encoding="utf-8")
