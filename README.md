@@ -17,7 +17,7 @@ The utilization rule uses exact decimal cross-multiplication and strict hysteres
 ## Data and verification
 Headers and hosts are trimmed; hosts are case-folded for matching but preserve their CSV spelling in output. UTF-8 BOM and UTF-16 are detected; Latin-1 is a documented fallback that can produce garbled names. Missing dates, invalid values, negative usage, non-positive totals, and out-of-range inode values are handled with warnings or strict-mode errors.
 
-The shipped sample was checked by hand: 865/1000=86.5%; the growth streak reaches two days on Sep 5; four days-to-full changes average 47.5 GB/day; 95-350/500*100=25 on Sep 8. The suite includes end-to-end and mutation tests.
+The shipped sample was checked by hand: 865/1000=86.5%; the growth streak reaches two days on Sep 5; four days-to-full changes average 47.5 GB/day, and 20 GB remaining / 47.5 is about 0.42 days; 95-350/500*100=25 on Sep 8. The suite includes end-to-end and boundary tests.
 
 ## Prompts and assistant mistakes
 **Main prompt used:** “Act as a Principal AI/ML Systems Engineer preparing a production-grade, zero-bloat CLI tool for a technical evaluation at Wissen Technology.” It requested `alerts.py`, the four rule state machines, standard-library-only code, tests, and README.
